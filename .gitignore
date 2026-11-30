@@ -8,3 +8,6 @@ tmp/
 !paper/reference/*.mat
 !paper/order4/data/*.mat
 __pycache__/
+
+# Optional MATLAB kinematics extension
+/src/gl_kinematics_mex.mex*

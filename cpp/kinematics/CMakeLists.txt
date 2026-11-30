@@ -1,0 +1,16 @@
+cmake_minimum_required(VERSION 3.18)
+project(green_laplace_kinematics LANGUAGES CXX)
+
+find_path(FFTW_INCLUDE_DIR fftw3.h REQUIRED)
+find_library(FFTW_LIBRARY NAMES fftw3 REQUIRED)
+add_library(gl_kinematics gl_kinematics.cpp fftw_transform.cpp)
+target_compile_features(gl_kinematics PUBLIC cxx_std_17)
+target_include_directories(gl_kinematics PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" PRIVATE "${FFTW_INCLUDE_DIR}")
+target_link_libraries(gl_kinematics PUBLIC "${FFTW_LIBRARY}")
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(gl_kinematics_test test_kinematics.cpp)
+    target_link_libraries(gl_kinematics_test PRIVATE gl_kinematics)
+    add_test(NAME gl_kinematics COMMAND gl_kinematics_test)
+endif()

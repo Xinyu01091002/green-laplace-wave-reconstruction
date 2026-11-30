@@ -110,6 +110,20 @@ These diagnostics are not silently added to the total field returned by
 `gl_spectral_surface`. R2/R4/R6 are not Green--Laplace ranks, and their
 fixed-FFT production implementation is not claimed as validated.
 
+## Water-column kinematics
+
+Python, MATLAB, and C++ evaluate the first- through third-order positive
+sum-harmonic fields in the water column. The plane interfaces return velocity
+potential and velocities together with the unsteady pressure contribution
+per unit density, `p = -d(phi)/dt`. The vertical coordinate runs from `-h`
+at the bed to `0` at still water level.
+
+- [Python interface](python/README.md#water-column-kinematics) accepts a
+  first-order elevation snapshot.
+- [MATLAB and standalone C++ interfaces](cpp/kinematics/README.md) accept
+  first-order modal amplitudes. MATLAB uses an optional C++17 MEX extension
+  backed by MATLAB FFTs. The standalone C++ library can use FFTW.
+
 ## Dependencies by task
 
 | Task | Dependencies |
