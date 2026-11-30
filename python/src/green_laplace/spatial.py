@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
+from ._kinematics import FlatPotential, KinematicsResult, KinematicsSpectra
 from ._spectral import (
     analytic_spectrum_from_real_field,
     assert_quadratic_support_is_alias_safe,
@@ -15,7 +16,7 @@ from ._spectral import (
     suppress_fft_roundoff,
 )
 from .quadrature import gauss_laguerre_rule
-from ._order3 import green_laplace_order3
+from ._order3 import green_laplace_flat_order3, green_laplace_order3
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,34 @@ class DirectionalFieldResult:
     components: dict[str, NDArray[np.float64] | NDArray[np.complex128]]
     audit: dict[str, Any]
 
+    _kinematics_spectra: KinematicsSpectra | None = field(
+        default=None, repr=False, compare=False
+    )
+
+    def kinematics(
+        self, z: ArrayLike, *, x: ArrayLike | None = None, y: ArrayLike | None = None
+    ) -> KinematicsResult:
+        """Evaluate flat-potential kinematics for -depth <= z <= 0.
+
+        With x and y omitted, a scalar z gives one horizontal FFT plane and a
+        one-dimensional z array gives a stack with shape (nz, ny, nx). Supply
+        both x and y for points or sections with broadcastable x, y and z.
+        """
+        if self._kinematics_spectra is None:
+            raise ValueError("reconstruct with retain_kinematics=True before evaluating kinematics")
+        z = np.asarray(z, dtype=float)
+        if x is None and y is None:
+            if z.ndim > 1:
+                raise ValueError("use a scalar or one-dimensional vector of depths on the FFT grid")
+            if z.ndim == 1:
+                z = z[:, None, None]
+            x, y, z = np.broadcast_arrays(self.x, self.y, z)
+            return self._kinematics_spectra.evaluate(x, y, z, fft_grid=True)
+        if x is None or y is None:
+            raise ValueError("supply both x and y for arbitrary kinematics coordinates")
+        x, y, z = np.broadcast_arrays(np.asarray(x, dtype=float), np.asarray(y, dtype=float), z)
+        return self._kinematics_spectra.evaluate(x, y, z, fft_grid=False)
+
 
 def reconstruct_directional_field(
     eta1: ArrayLike,
@@ -40,24 +69,31 @@ def reconstruct_directional_field(
     time: float = 0.0,
     order: int = 2,
     eta22_rank: int = 6,
+    retain_kinematics: bool = False,
+    kinematics_rank: int = 8,
     allow_below_model_parent_domain: bool = False,
 ) -> DirectionalFieldResult:
     """Reconstruct a strict-forward directional field from a real ``eta1`` grid.
 
     ``eta1`` is the physical first-order elevation at the time origin.  The
-    current implementation supports the linear field and the positive
-    sum-frequency second-order elevation.  Surface ``psi11`` is returned with
-    the same definition used by the MATLAB implementation.
+    spatial reconstruction supports linear and positive sum-frequency fields
+    through third order. Set ``retain_kinematics=True`` to keep the flat-reference
+    potential and its time derivative for later plane or point evaluation.
     """
     field = np.asarray(eta1, dtype=float)
     if field.ndim != 2:
         raise ValueError("eta1 must be a two-dimensional array")
-    if not np.isfinite(time) or depth <= 0 or gravity <= 0:
+    if not np.all(np.isfinite([time, depth, gravity])) or depth <= 0 or gravity <= 0:
         raise ValueError("time must be finite; depth and gravity must be positive")
     if order not in (1, 2, 3):
         raise ValueError("order must be 1, 2, or 3")
     if not isinstance(eta22_rank, int) or eta22_rank < 1 or eta22_rank > 16:
         raise ValueError("eta22_rank must be an integer from 1 to 16")
+
+    if retain_kinematics and (
+        not isinstance(kinematics_rank, int) or not 4 <= kinematics_rank <= 16
+    ):
+        raise ValueError("kinematics_rank must be an integer from 4 to 16")
 
     ny, nx = field.shape
     kx, ky = fft_wavenumber_grid(lx, ly, nx, ny)
@@ -68,7 +104,8 @@ def reconstruct_directional_field(
     qy = depth * ky
     q = np.hypot(qx, qy)
     nu = np.sqrt(q * np.tanh(q))
-    phase = np.exp(-1j * np.sqrt(gravity / depth) * nu * time)
+    frequency_scale = np.sqrt(gravity / depth)
+    phase = np.exp(-1j * frequency_scale * nu * time)
     spectrum = initial_spectrum * phase
 
     eta11_plus = depth * np.fft.ifft2(spectrum)
@@ -87,18 +124,24 @@ def reconstruct_directional_field(
     eta_plus = eta11_plus.copy()
     psi_plus = psi11_plus.copy()
     component_audits: dict[str, Any] = {}
+    flat_terms: list[FlatPotential] = []
+    if retain_kinematics:
+        flat_terms.append(FlatPotential(psi11_spectrum, -1j * nu * psi11_spectrum))
 
     if order >= 2:
         eta22_dimensionless, eta22_audit = _green_laplace_eta22(
             spectrum, qx, qy, eta22_rank
         )
         eta22_plus = depth * eta22_dimensionless
-        psi22_dimensionless, psi22_audit = _green_laplace_psi22(
+        psi22_dimensionless, psi22_audit, phi22 = _green_laplace_psi22(
             spectrum,
             qx,
             qy,
             allow_below_model_parent_domain=allow_below_model_parent_domain,
+            kinematics_rank=kinematics_rank if retain_kinematics else None,
         )
+        if phi22 is not None:
+            flat_terms.append(phi22)
         psi22_plus = potential_scale * psi22_dimensionless
         components["eta22_plus"] = eta22_plus
         components["eta22"] = np.real(eta22_plus)
@@ -113,6 +156,8 @@ def reconstruct_directional_field(
         eta33_dimensionless, psi33_dimensionless, order3_audit = green_laplace_order3(
             spectrum, qx, qy
         )
+        if retain_kinematics:
+            flat_terms.append(green_laplace_flat_order3(spectrum, qx, qy, rank=kinematics_rank))
         eta33_plus = depth * eta33_dimensionless
         psi33_plus = potential_scale * psi33_dimensionless
         components["eta33_plus"] = eta33_plus
@@ -143,6 +188,31 @@ def reconstruct_directional_field(
         "stokes_correction": False,
         "component_audits": component_audits,
     }
+    kinematics_spectra = None
+    if retain_kinematics:
+        if any(
+            not np.all(np.isfinite(component))
+            for term in flat_terms
+            for component in (term.phi, term.phi_t)
+        ):
+            raise ValueError("kinematics quadrature produced non-finite potential coefficients")
+        audit["kinematics"] = {
+            "quadrature_rank_per_branch": kinematics_rank if order >= 2 else None,
+            "pressure_definition": "-dphi/dt",
+            "vertical_reference": "z=0 at still water level",
+        }
+        kinematics_spectra = KinematicsSpectra(
+            depth,
+            kx,
+            ky,
+            tuple(
+                FlatPotential(
+                    potential_scale * term.phi,
+                    potential_scale * frequency_scale * term.phi_t,
+                )
+                for term in flat_terms
+            ),
+        )
     return DirectionalFieldResult(
         x=x,
         y=y,
@@ -150,6 +220,7 @@ def reconstruct_directional_field(
         psi=np.real(psi_plus),
         components=components,
         audit=audit,
+        _kinematics_spectra=kinematics_spectra,
     )
 
 
@@ -237,7 +308,8 @@ def _green_laplace_psi22(
     qy: NDArray[np.float64],
     *,
     allow_below_model_parent_domain: bool,
-) -> tuple[NDArray[np.complex128], dict[str, Any]]:
+    kinematics_rank: int | None,
+) -> tuple[NDArray[np.complex128], dict[str, Any], FlatPotential | None]:
     q = np.hypot(qx, qy)
     nu = np.sqrt(q * np.tanh(q))
     safe_nu = np.maximum(nu, np.finfo(float).tiny)
@@ -273,32 +345,47 @@ def _green_laplace_psi22(
             nodes[1] / (4.0 * (np.sqrt(2.0) + 1.0) ** 2),
         ]
     )
-    resolvent = np.zeros_like(eta11_spectrum)
-    for branch_name, branch_scale, source_k_sign in zip(
-        ("slow", "fast"), branch_scales, (-1.0, 1.0), strict=True
-    ):
-        if branch_scale <= 0 or not np.isfinite(branch_scale):
-            raise ValueError("invalid dual-branch Green--Laplace scale")
-        for node, weight in zip(nodes, weights, strict=True):
-            tau = node / branch_scale
-            coefficient = weight * np.exp(node) / branch_scale / 8.0
-            response = _radial_balanced_branch_response(
-                eta11_spectrum,
-                qx,
-                qy,
-                q,
-                nu,
-                safe_nu,
-                sqrt_a,
-                safe_a,
-                tau,
-                branch_name,
-                source_k_sign,
-                masks,
-                shifts,
-                pair_supports,
-            )
-            resolvent += 1j * coefficient * response
+    def solve_branch_pair(nodes, weights, *, time_derivative):
+        resolvent = np.zeros_like(eta11_spectrum)
+        resolvent_t = np.zeros_like(eta11_spectrum) if time_derivative else None
+        for branch_name, branch_scale, source_k_sign in zip(
+            ("slow", "fast"), branch_scales, (-1.0, 1.0), strict=True
+        ):
+            if branch_scale <= 0 or not np.isfinite(branch_scale):
+                raise ValueError("invalid dual-branch Green--Laplace scale")
+            for node, weight in zip(nodes, weights, strict=True):
+                tau = node / branch_scale
+                coefficient = weight * np.exp(node) / branch_scale / 8.0
+                response, response_t = _radial_balanced_branch_response(
+                    eta11_spectrum,
+                    qx,
+                    qy,
+                    q,
+                    nu,
+                    safe_nu,
+                    sqrt_a,
+                    safe_a,
+                    tau,
+                    branch_name,
+                    source_k_sign,
+                    masks,
+                    shifts,
+                    pair_supports,
+                    retain_kinematics=time_derivative,
+                )
+                resolvent += 1j * coefficient * response
+                if resolvent_t is not None and response_t is not None:
+                    resolvent_t += 1j * coefficient * response_t
+        return resolvent, resolvent_t
+
+    resolvent, _ = solve_branch_pair(nodes, weights, time_derivative=False)
+    flat = None
+    if kinematics_rank is not None:
+        flat_spectrum, flat_t_spectrum = solve_branch_pair(
+            *gauss_laguerre_rule(kinematics_rank), time_derivative=True
+        )
+        assert flat_t_spectrum is not None
+        flat = FlatPotential(flat_spectrum, flat_t_spectrum)
 
     eta11 = np.fft.ifft2(eta11_spectrum)
     phi1z = -1j * np.fft.ifft2(eta11_spectrum * nu)
@@ -316,7 +403,7 @@ def _green_laplace_psi22(
         "below_model_parent_domain": below_domain,
         "below_model_spectral_mass": below_mass,
         "interaction_enumeration": False,
-    }
+    }, flat
 
 
 def _radial_balance_channels(
@@ -361,37 +448,53 @@ def _radial_balanced_branch_response(
     masks: list[NDArray[np.bool_]],
     shifts: list[float],
     pair_supports: list[list[NDArray[np.bool_]]],
-) -> NDArray[np.complex128]:
+    *,
+    retain_kinematics: bool,
+) -> tuple[NDArray[np.complex128], NDArray[np.complex128] | None]:
     fields = []
+    fields_t = []
     for mask, shift in zip(masks, shifts, strict=True):
         channel_spectrum = spectrum * mask * np.exp(-tau * (nu - shift))
         fields.append(_psi22_source_fields(channel_spectrum, qx, qy, q, nu, safe_nu))
+        if retain_kinematics:
+            fields_t.append(
+                _psi22_source_fields(-1j * nu * channel_spectrum, qx, qy, q, nu, safe_nu)
+            )
     response = np.zeros_like(spectrum)
+    response_t = np.zeros_like(spectrum) if retain_kinematics else None
     for first, left in enumerate(fields):
         for second, right in enumerate(fields):
-            source_d = (
-                2.0 * left["v"] * right["v_nu2"]
-                + left["v_nu"] * right["v_nu"]
-                - left["hx"] * right["hx"]
-                - left["hy"] * right["hy"]
-            )
-            source_k = 2.0 * left["v"] * right["radial"] + 2.0 * (
-                left["hx"] * right["jx"] + left["hy"] * right["jy"]
-            )
-            source_d_spectrum = np.fft.fft2(source_d)
-            source_k_spectrum = np.fft.fft2(source_k)
-            pair_support = pair_supports[first][second]
+            support = pair_supports[first][second]
             shift_sum = shifts[first] + shifts[second]
             if branch_name == "slow":
-                output_factor = np.exp((sqrt_a - shift_sum) * tau)
+                output_factor = np.exp((sqrt_a[support] - shift_sum) * tau)
             else:
-                output_factor = np.exp(-(sqrt_a + shift_sum) * tau)
-            pair_response = output_factor * (
-                source_d_spectrum + source_k_sign * source_k_spectrum / safe_a
+                output_factor = np.exp(-(sqrt_a[support] + shift_sum) * tau)
+            source_d, source_k = _psi22_sources(left, right)
+            response[support] += output_factor * (
+                np.fft.fft2(source_d)[support] + source_k_sign * np.fft.fft2(source_k)[support] / safe_a[support]
             )
-            pair_response[~pair_support] = 0.0
-            response += pair_response
-    return response
+            if response_t is not None:
+                left_d, left_k = _psi22_sources(fields_t[first], right)
+                right_d, right_k = _psi22_sources(left, fields_t[second])
+                response_t[support] += output_factor * (
+                    np.fft.fft2(left_d + right_d)[support]
+                    + source_k_sign * np.fft.fft2(left_k + right_k)[support] / safe_a[support]
+                )
+    return response, response_t
+
+
+def _psi22_sources(left, right):
+    source_d = (
+        2.0 * left["v"] * right["v_nu2"]
+        + left["v_nu"] * right["v_nu"]
+        - left["hx"] * right["hx"]
+        - left["hy"] * right["hy"]
+    )
+    source_k = 2.0 * left["v"] * right["radial"] + 2.0 * (
+        left["hx"] * right["jx"] + left["hy"] * right["jy"]
+    )
+    return source_d, source_k
 
 
 def _psi22_source_fields(

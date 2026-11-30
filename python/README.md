@@ -74,6 +74,48 @@ psi33 = result.components["psi33"]
 The real spatial input is interpreted using the forward-x convention
 `exp(i*(kx*x+ky*y)-i*omega*t)`.
 
+## Water-column kinematics
+
+Opt in when reconstructing the directional snapshot. The retained spectra can
+be reused for several planes at the same time.
+
+```python
+import numpy as np
+from green_laplace import reconstruct_directional_field
+
+result = reconstruct_directional_field(
+    eta1_xy, lx=Lx, ly=Ly, depth=h, time=t, order=3,
+    retain_kinematics=True,
+)
+
+horizontal = result.kinematics(z=[-0.25 * h, -0.5 * h])
+section = result.kinematics(
+    z=np.linspace(-h, 0.0, 80)[:, None],
+    x=result.x[0, :],
+    y=0.0,
+)
+phi, u, v, w, p = section.phi, section.u, section.v, section.w, section.p
+phi33 = section.components["phi33"]
+```
+
+A scalar depth gives one horizontal plane with shape `(ny, nx)`. A depth
+vector gives shape `(nz, ny, nx)`. Supply broadcastable `x`, `y` and `z`
+coordinates for vertical or oblique sections and for individual points.
+
+Coordinates are in metres with `z=0` at still water level. Evaluation is
+limited to `-h <= z <= 0`, and all requested points are evaluated regardless
+of the instantaneous free-surface position. The returned potential `phi` is
+in m²/s, velocities are in m/s, and `p = -d(phi)/dt` is the unsteady pressure
+contribution per unit density in m²/s². Hydrostatic and quadratic Bernoulli
+terms are outside this output.
+
+The solver uses positive pure sums through the requested order and linear
+parent frequencies. The kinematics use separate slow and fast quadrature
+scales for the flat-reference potential. The optional `kinematics_rank`
+sets the nodes per branch and defaults to 8. Raising it can help assess
+quadrature sensitivity. The standard surface solver still computes
+`psi = phi(z=eta)` with its own quadrature.
+
 ## Single-direction time record
 
 ```python
